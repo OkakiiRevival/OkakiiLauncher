@@ -3,7 +3,7 @@
 The launcher for [Okakii](https://okakii.lol). Press **Play** on a game at okakii.lol and the
 launcher installs (or updates) the right client and joins you into the server.
 
-<p align="center"><img src="assets/logo.png" width="96" alt="Okakii"></p>
+<p align="center"><img src="https://okakii.lol/okakii-brand/okakii-logo.png" width="96" alt="Okakii"></p>
 
 ## Download
 
