@@ -42,19 +42,16 @@ const W: i32 = 576;
 const H: i32 = 480;
 const PANEL: i32 = 396;
 const TIMER_MARQUEE: usize = 1;
-const TIMER_POLL: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 struct Ui {
     status: String,
     progress: i32,
     marquee: f32,
-    spin: f32,
-    success: bool,
     hover_ok: bool,
 }
 
-static UI: Mutex<Ui> = Mutex::new(Ui { status: String::new(), progress: -1, marquee: 0.0, spin: 0.0, success: false, hover_ok: false });
+static UI: Mutex<Ui> = Mutex::new(Ui { status: String::new(), progress: -1, marquee: 0.0, hover_ok: false });
 static HWND_G: AtomicUsize = AtomicUsize::new(0);
 static DPI: AtomicU32 = AtomicU32::new(96);
 static LOGO: AtomicUsize = AtomicUsize::new(0);
@@ -909,11 +906,7 @@ fn setup() {
         }
     }
     make_shortcuts();
-    UI.lock().unwrap().success = true;
-    unsafe {
-        InvalidateRect(hwnd(), null(), 0);
-        SetTimer(hwnd(), TIMER_POLL, 300, None);
-    }
+    start_player();
 }
 
 fn make_shortcuts() {
@@ -946,14 +939,16 @@ foreach ($d in [Environment]::GetFolderPath('Desktop'), (Join-Path ([Environment
 
 // The "Okakii Player" shortcut: the 2026 app on its own home screen, signed in from the last Play.
 fn open_player() {
+    if resolve_client_exe("2026").exists() { start_player() } else { setup() }
+}
+
+fn start_player() {
     let exe = resolve_client_exe("2026");
     if !exe.exists() {
-        setup();
-        if !resolve_client_exe("2026").exists() {
-            return;
-        }
+        return error_and_close(&format!("Couldn't install the client.
+Expected:
+{}", exe.display()));
     }
-    let exe = resolve_client_exe("2026");
     set_status("Starting Okakii ...");
     run_host_patcher();
     let dir = exe.parent().unwrap_or(Path::new("."));
@@ -1049,46 +1044,33 @@ fn paint(dc: HDC, w: i32, h: i32) {
         fill(dc, RECT { left: 0, top: panel, right: w, bottom: h }, BG);
         SetBkMode(dc, TRANSPARENT as i32);
 
-        if ui.success {
-            draw_text(dc, "OKAKII IS SUCCESSFULLY INSTALLED!", RECT { left: 0, top: sc(160), right: w, bottom: sc(196) }, font(24, 600, "Segoe UI Semibold"), TEXT);
-            draw_text(dc, "Click 'Play' on any experience, or open Okakii Studio from the Start menu.", RECT { left: sc(16), top: sc(198), right: w - sc(16), bottom: sc(222) }, font(14, 400, "Segoe UI"), TEXT);
-            fill(dc, RECT { left: 0, top: panel, right: w, bottom: panel + sc(4) }, TEXT);
+        draw_image(dc, &LOGO, w as f32 / 2.0, panel as f32 / 2.0, sc(250) as f32, 0.0);
+        let bar = RECT { left: 0, top: panel, right: w, bottom: panel + sc(4) };
+        fill(dc, bar, rgb(57, 59, 61));
+        let (x0, x1) = if ui.progress >= 0 {
+            (0, w * ui.progress.min(100) / 100)
         } else {
-            let t = ui.spin.fract();
-            let eased = if t < 0.6 { let x = t / 0.6; x * x * (3.0 - 2.0 * x) } else { 1.0 };
-            draw_image(dc, &LOGO, w as f32 / 2.0, panel as f32 / 2.0, sc(250) as f32, (ui.spin.floor() + eased) * 90.0);
-            let bar = RECT { left: 0, top: panel, right: w, bottom: panel + sc(4) };
-            fill(dc, bar, rgb(57, 59, 61));
-            let (x0, x1) = if ui.progress >= 0 {
-                (0, w * ui.progress.min(100) / 100)
-            } else {
-                let x = (w as f32 * ui.marquee) as i32;
-                (x.max(0), (x + w * 28 / 100).min(w))
-            };
-            if x1 > x0 {
-                fill(dc, RECT { left: x0, top: bar.top, right: x1, bottom: bar.bottom }, TEXT);
-            }
+            let x = (w as f32 * ui.marquee) as i32;
+            (x.max(0), (x + w * 28 / 100).min(w))
+        };
+        if x1 > x0 {
+            fill(dc, RECT { left: x0, top: bar.top, right: x1, bottom: bar.bottom }, TEXT);
         }
 
         let foot = panel + sc(4);
         draw_image(dc, &WORDMARK, sc(30 + 50) as f32, ((foot + h) / 2) as f32, sc(100) as f32, 0.0);
-        if !ui.success {
+        {
             draw_text(dc, &ui.status, RECT { left: sc(140), top: foot, right: w - sc(110), bottom: h }, font(13, 400, "Segoe UI"), MUTED);
         }
         let b = ok_button();
-        let brush = CreateSolidBrush(match (ui.success, ui.hover_ok) {
-            (true, false) => rgb(51, 95, 255),
-            (true, true) => rgb(87, 124, 255),
-            (false, false) => rgb(57, 59, 61),
-            (false, true) => rgb(78, 80, 83),
-        });
+        let brush = CreateSolidBrush(if ui.hover_ok { rgb(78, 80, 83) } else { rgb(57, 59, 61) });
         let old_brush = SelectObject(dc, brush);
         let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
         RoundRect(dc, b.left, b.top, b.right + 1, b.bottom + 1, sc(8), sc(8));
         SelectObject(dc, old_brush);
         SelectObject(dc, old_pen);
         DeleteObject(brush);
-        draw_text(dc, if ui.success { "Ok" } else { "Cancel" }, b, font(15, 400, "Segoe UI"), TEXT);
+        draw_text(dc, "Cancel", b, font(15, 400, "Segoe UI"), TEXT);
     }
 }
 
@@ -1119,8 +1101,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_TIMER if wp == TIMER_MARQUEE => {
             let mut ui = UI.lock().unwrap();
-            if !ui.success {
-                ui.spin += 16.0 / 1100.0;
+            {
                 if ui.progress < 0 {
                     ui.marquee += 0.012;
                     if ui.marquee > 1.0 {
@@ -1131,16 +1112,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             return 0;
         }
-        // Like the classic bootstrapper: once installed, the window closes itself when a game starts.
-        WM_TIMER if wp == TIMER_POLL => {
-            if !pids(EXE_NAME).is_empty() || !pids(EXE_ALIAS).is_empty() {
-                DestroyWindow(h);
-            }
-            return 0;
-        }
         WM_KEYDOWN => {
             let key = wp as u16;
-            if key == VK_ESCAPE || (key == VK_RETURN && UI.lock().unwrap().success) {
+            if key == VK_ESCAPE {
                 DestroyWindow(h);
             }
             return 0;
@@ -1195,14 +1169,12 @@ fn main() {
     let preview = args.iter().any(|a| a == "--preview");
     let player = args.iter().any(|a| a == "--player");
     let job = if preview { None } else { args.first().and_then(|a| parse_link(a)) };
-    let success = preview && args.iter().any(|a| a == "--done");
 
     if !preview {
         ensure_existence();
         register_protocol();
     }
     UI.lock().unwrap().status = "Connecting to Okakii ...".into();
-    UI.lock().unwrap().success = success;
     load_logo();
 
     unsafe {
