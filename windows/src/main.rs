@@ -905,8 +905,30 @@ fn setup() {
             let _ = fs::write(version_file(year), &remote);
         }
     }
+    register_studio_protocols();
     make_shortcuts();
     start_player();
+}
+
+// Studio's browser sign-in comes back on okakii-studio-auth:, and pages open it through okakii-studio:.
+fn register_studio_protocols() {
+    let studio = clients_root().join(STUDIO_YEAR).join(STUDIO_EXE);
+    if !studio.exists() {
+        return;
+    }
+    let command = format!("\"{}\" \"%1\"", studio.display());
+    for scheme in ["okakii-studio", "okakii-studio-auth"] {
+        let root = format!(r"Software\Classes\{scheme}");
+        if let (Some(k), Some(cmd)) = (reg_create(&root), reg_create(&format!(r"{root}\shell\open\command"))) {
+            reg_set(k, "", &format!("URL:{scheme}"));
+            reg_set(k, "URL Protocol", "");
+            reg_set(cmd, "", &command);
+            unsafe {
+                RegCloseKey(k);
+                RegCloseKey(cmd);
+            }
+        }
+    }
 }
 
 fn make_shortcuts() {
