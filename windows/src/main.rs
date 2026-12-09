@@ -30,14 +30,17 @@ const DOWNLOAD_BASE: &str = "https://okakii.lol/download";
 // Both names ship in every client zip, so prefer the real one and fall back to the alias.
 const EXE_NAME: &str = "RobloxPlayerBeta.exe";
 const EXE_ALIAS: &str = "OkakiiPlayerBeta.exe";
+const STUDIO_YEAR: &str = "Studio2026";
+const STUDIO_EXE: &str = "RobloxStudioBeta.exe";
 // Bump together with OkakiiLauncher.version on the site whenever a new launcher ships.
-const LAUNCHER_VERSION: i32 = 21;
+const LAUNCHER_VERSION: i32 = 22;
 const UPDATED_FLAG: &str = "--updated";
 // Bump when the site starts serving fixed versions of assets players may already have cached.
 const ASSET_CACHE_EPOCH: &str = "1";
 
-const W: i32 = 520;
-const H: i32 = 320;
+const W: i32 = 576;
+const H: i32 = 480;
+const PANEL: i32 = 396;
 const TIMER_MARQUEE: usize = 1;
 const TIMER_POLL: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -46,14 +49,17 @@ struct Ui {
     status: String,
     progress: i32,
     marquee: f32,
+    spin: f32,
     success: bool,
     hover_ok: bool,
 }
 
-static UI: Mutex<Ui> = Mutex::new(Ui { status: String::new(), progress: -1, marquee: 0.0, success: false, hover_ok: false });
+static UI: Mutex<Ui> = Mutex::new(Ui { status: String::new(), progress: -1, marquee: 0.0, spin: 0.0, success: false, hover_ok: false });
 static HWND_G: AtomicUsize = AtomicUsize::new(0);
 static DPI: AtomicU32 = AtomicU32::new(96);
 static LOGO: AtomicUsize = AtomicUsize::new(0);
+static WORDMARK: AtomicUsize = AtomicUsize::new(0);
+static PRODUCT: Mutex<&str> = Mutex::new("Okakii");
 
 struct Job {
     place: String,
@@ -192,10 +198,10 @@ fn download(url: &str, dest: &Path, show_progress: bool) -> Result<(), Box<dyn s
         if shown != last {
             last = shown;
             if total > 0 {
-                set_status(format!("Downloading Okakii ... {shown}%"));
+                set_status(format!("Downloading {} ... {shown}%", PRODUCT.lock().unwrap()));
                 set_progress(shown as i32);
             } else {
-                set_status(format!("Downloading Okakii ... {shown} MB"));
+                set_status(format!("Downloading {} ... {shown} MB", PRODUCT.lock().unwrap()));
             }
         }
     }
@@ -365,14 +371,16 @@ fn resolve_client_exe(year: &str) -> PathBuf {
 }
 
 fn install_client(year: &str, version: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
-    set_status("Downloading Okakii ...");
+    let product = if year == STUDIO_YEAR { "Okakii Studio" } else { "Okakii" };
+    *PRODUCT.lock().unwrap() = product;
+    set_status(format!("Downloading {product} ..."));
     set_progress(0);
     fs::create_dir_all(clients_root())?;
     let v = version.map(str::to_string).unwrap_or_else(|| ticks().to_string());
     let url = format!("{DOWNLOAD_BASE}/OkakiiClient{year}.zip?v={}", percent_encode(&v));
     let tmp = env::temp_dir().join(format!("OkakiiClient{year}.{:x}.zip", ticks()));
     let result = download(&url, &tmp, true).and_then(|_| {
-        set_status("Installing Okakii ...");
+        set_status(format!("Installing {product} ..."));
         set_progress(-1);
         extract(&tmp, &clients_root())
     });
@@ -885,18 +893,91 @@ fn launch(job: Job) {
     launch_client(&job, &exe);
 }
 
+// What the downloaded installer does when opened on its own: install the 2026 player and Studio, add their shortcuts.
+fn setup() {
+    if try_self_update() {
+        return close();
+    }
+    for (year, exe) in [("2026", EXE_NAME), (STUDIO_YEAR, STUDIO_EXE)] {
+        let Some(remote) = get_text(&format!("{DOWNLOAD_BASE}/OkakiiClient{year}.version"), Duration::from_secs(30)) else { continue };
+        let local = fs::read_to_string(version_file(year)).ok().map(|s| s.trim().to_string());
+        if !clients_root().join(year).join(exe).exists() || local.as_deref() != Some(remote.as_str()) {
+            if let Err(e) = install_client(year, Some(&remote)) {
+                return error_and_close(&format!("Error: {e}"));
+            }
+            let _ = fs::write(version_file(year), &remote);
+        }
+    }
+    make_shortcuts();
+    UI.lock().unwrap().success = true;
+    unsafe {
+        InvalidateRect(hwnd(), null(), 0);
+        SetTimer(hwnd(), TIMER_POLL, 300, None);
+    }
+}
+
+fn make_shortcuts() {
+    let dir = okakii_dir();
+    for (name, bytes) in [("okakii.ico", &include_bytes!("../../assets/okakii.ico")[..]), ("okakii-studio.ico", &include_bytes!("../../assets/okakii-studio.ico")[..])] {
+        let _ = fs::write(dir.join(name), bytes);
+    }
+    let studio = clients_root().join(STUDIO_YEAR).join(STUDIO_EXE);
+    let q = |p: &Path| p.display().to_string().replace('\'', "''");
+    let script = r#"$s = New-Object -ComObject WScript.Shell
+foreach ($d in [Environment]::GetFolderPath('Desktop'), (Join-Path ([Environment]::GetFolderPath('Programs')) 'Okakii')) {
+  New-Item -ItemType Directory -Force $d | Out-Null
+  $l = $s.CreateShortcut("$d\Okakii Player.lnk"); $l.TargetPath = 'LAUNCHER'; $l.Arguments = '--player'; $l.IconLocation = 'DIR\okakii.ico'; $l.Save()
+  if (Test-Path 'STUDIO') { $l = $s.CreateShortcut("$d\Okakii Studio.lnk"); $l.TargetPath = 'STUDIO'; $l.WorkingDirectory = 'SDIR'; $l.IconLocation = 'DIR\okakii-studio.ico'; $l.Save() }
+}
+"#
+    .replace("LAUNCHER", &q(&launcher_path()))
+    .replace("SDIR", &q(studio.parent().unwrap_or(Path::new("."))))
+    .replace("STUDIO", &q(&studio))
+    .replace("DIR", &q(&dir));
+    let tmp = env::temp_dir().join("OkakiiShortcuts.ps1");
+    if fs::write(&tmp, script).is_ok() {
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &tmp.to_string_lossy()])
+            .creation_flags(0x08000000)
+            .status();
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+// The "Okakii Player" shortcut: the 2026 app on its own home screen, signed in from the last Play.
+fn open_player() {
+    let exe = resolve_client_exe("2026");
+    if !exe.exists() {
+        setup();
+        if !resolve_client_exe("2026").exists() {
+            return;
+        }
+    }
+    let exe = resolve_client_exe("2026");
+    set_status("Starting Okakii ...");
+    run_host_patcher();
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    seed_2026_client_settings(dir);
+    if Command::new(&exe).arg("--app").current_dir(dir).spawn().is_err() {
+        return error_and_close("Failed to launch the client.");
+    }
+    thread::sleep(Duration::from_millis(800));
+    close();
+}
+
 fn load_logo() {
-    let png = include_bytes!("../../assets/logo.png");
     unsafe {
         let mut token = 0usize;
         let input = gp::GdiplusStartupInput { GdiplusVersion: 1, DebugEventCallback: 0, SuppressBackgroundThread: 0, SuppressExternalCodecs: 0 };
         if gp::GdiplusStartup(&mut token, &input, null_mut()) != gp::Ok {
             return;
         }
-        let stream = SHCreateMemStream(png.as_ptr(), png.len() as u32);
-        let mut bmp: *mut gp::GpBitmap = null_mut();
-        if !stream.is_null() && gp::GdipCreateBitmapFromStream(stream, &mut bmp) == gp::Ok {
-            LOGO.store(bmp as usize, Ordering::Relaxed);
+        for (png, slot) in [(&include_bytes!("../../assets/mark.png")[..], &LOGO), (&include_bytes!("../../assets/wordmark.png")[..], &WORDMARK)] {
+            let stream = SHCreateMemStream(png.as_ptr(), png.len() as u32);
+            let mut bmp: *mut gp::GpBitmap = null_mut();
+            if !stream.is_null() && gp::GdipCreateBitmapFromStream(stream, &mut bmp) == gp::Ok {
+                slot.store(bmp as usize, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -906,7 +987,7 @@ fn font(px: i32, weight: i32, face: &str) -> HFONT {
 }
 
 fn ok_button() -> RECT {
-    RECT { left: sc(W / 2 - 60), top: sc(H - 50), right: sc(W / 2 + 60), bottom: sc(H - 16) }
+    RECT { left: sc(W - 96), top: sc(PANEL + 22), right: sc(W - 30), bottom: sc(PANEL + 58) }
 }
 
 fn draw_text(dc: HDC, text: &str, mut r: RECT, f: HFONT, color: COLORREF) {
@@ -932,83 +1013,89 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
 }
 
+const BG: COLORREF = rgb(25, 27, 29);
+const TEXT: COLORREF = rgb(247, 247, 248);
+const MUTED: COLORREF = rgb(160, 162, 166);
+
+// Draws an image fitted into a box of `size` around (cx, cy), turned by `angle` degrees.
+unsafe fn draw_image(dc: HDC, slot: &AtomicUsize, cx: f32, cy: f32, size: f32, angle: f32) {
+    let img = slot.load(Ordering::Relaxed) as *mut gp::GpImage;
+    if img.is_null() {
+        return;
+    }
+    let (mut iw, mut ih) = (0u32, 0u32);
+    gp::GdipGetImageWidth(img, &mut iw);
+    gp::GdipGetImageHeight(img, &mut ih);
+    let k = size / iw.max(ih).max(1) as f32;
+    let (lw, lh) = (iw as f32 * k, ih as f32 * k);
+    let mut g: *mut gp::GpGraphics = null_mut();
+    if gp::GdipCreateFromHDC(dc, &mut g) != gp::Ok {
+        return;
+    }
+    gp::GdipSetInterpolationMode(g, gp::InterpolationModeHighQualityBicubic);
+    gp::GdipSetPixelOffsetMode(g, gp::PixelOffsetModeHighQuality);
+    gp::GdipRotateWorldTransform(g, angle, gp::MatrixOrderAppend);
+    gp::GdipTranslateWorldTransform(g, cx, cy, gp::MatrixOrderAppend);
+    gp::GdipDrawImageRect(g, img, -lw / 2.0, -lh / 2.0, lw, lh);
+    gp::GdipDeleteGraphics(g);
+}
+
+// Laid out like Roblox's 2026 installer: blue panel with the turning mark, a hairline progress bar, dark footer.
 fn paint(dc: HDC, w: i32, h: i32) {
     let ui = UI.lock().unwrap();
     unsafe {
-        fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, rgb(255, 255, 255));
-        let pen = CreatePen(PS_SOLID, 1, rgb(200, 200, 200));
-        let old_pen = SelectObject(dc, pen);
-        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        Rectangle(dc, 0, 0, w, h);
-        SelectObject(dc, old_pen);
-        SelectObject(dc, old_brush);
-        DeleteObject(pen);
+        let panel = sc(PANEL);
+        fill(dc, RECT { left: 0, top: 0, right: w, bottom: panel }, rgb(51, 95, 255));
+        fill(dc, RECT { left: 0, top: panel, right: w, bottom: h }, BG);
         SetBkMode(dc, TRANSPARENT as i32);
 
-        let logo = LOGO.load(Ordering::Relaxed) as *mut gp::GpImage;
-        if !logo.is_null() {
-            let (mut iw, mut ih) = (0u32, 0u32);
-            gp::GdipGetImageWidth(logo, &mut iw);
-            gp::GdipGetImageHeight(logo, &mut ih);
-            let size = sc(104);
-            let (lw, lh) = if iw > ih { (size, size * ih as i32 / iw as i32) } else { (size * iw as i32 / ih.max(1) as i32, size) };
-            let mut g: *mut gp::GpGraphics = null_mut();
-            if gp::GdipCreateFromHDC(dc, &mut g) == gp::Ok {
-                gp::GdipSetInterpolationMode(g, gp::InterpolationModeHighQualityBicubic);
-                gp::GdipDrawImageRectI(g, logo, (w - lw) / 2, sc(58) + (size - lh) / 2, lw, lh);
-                gp::GdipDeleteGraphics(g);
-            }
-        }
-
         if ui.success {
-            draw_text(dc, "OKAKII IS SUCCESSFULLY INSTALLED!", RECT { left: 0, top: sc(178), right: w, bottom: sc(210) }, font(24, 300, "Segoe UI Light"), rgb(25, 25, 25));
-            draw_text(dc, "Click the 'Play' button on any game to join the action!", RECT { left: 0, top: sc(210), right: w, bottom: sc(236) }, font(15, 400, "Segoe UI"), rgb(25, 25, 25));
-            let b = ok_button();
-            let brush = CreateSolidBrush(if ui.hover_ok { rgb(63, 198, 121) } else { rgb(2, 183, 87) });
-            let old_brush = SelectObject(dc, brush);
-            let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-            RoundRect(dc, b.left, b.top, b.right + 1, b.bottom + 1, sc(6), sc(6));
-            SelectObject(dc, old_brush);
-            SelectObject(dc, old_pen);
-            DeleteObject(brush);
-            draw_text(dc, "Ok", b, font(18, 400, "Segoe UI"), rgb(255, 255, 255));
-            return;
-        }
-
-        draw_text(dc, &ui.status, RECT { left: sc(20), top: sc(196), right: w - sc(20), bottom: sc(222) }, font(15, 400, "Segoe UI"), rgb(34, 34, 34));
-
-        let bar = RECT { left: sc(30), top: sc(236), right: w - sc(30), bottom: sc(256) };
-        fill(dc, bar, rgb(230, 230, 230));
-        let inner = RECT { left: bar.left + 1, top: bar.top + 1, right: bar.right - 1, bottom: bar.bottom - 1 };
-        let iw = inner.right - inner.left;
-        let (x0, x1) = if ui.progress >= 0 {
-            (inner.left, inner.left + iw * ui.progress.min(100) / 100)
+            draw_text(dc, "OKAKII IS SUCCESSFULLY INSTALLED!", RECT { left: 0, top: sc(160), right: w, bottom: sc(196) }, font(24, 600, "Segoe UI Semibold"), TEXT);
+            draw_text(dc, "Click 'Play' on any experience, or open Okakii Studio from the Start menu.", RECT { left: sc(16), top: sc(198), right: w - sc(16), bottom: sc(222) }, font(14, 400, "Segoe UI"), TEXT);
+            fill(dc, RECT { left: 0, top: panel, right: w, bottom: panel + sc(4) }, TEXT);
         } else {
-            let x = inner.left + (iw as f32 * ui.marquee) as i32;
-            (x.max(inner.left), (x + iw * 28 / 100).min(inner.right))
-        };
-        if x1 > x0 {
-            let rows = inner.bottom - inner.top;
-            for y in 0..rows {
-                let t = y as f32 / (rows - 1).max(1) as f32;
-                let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
-                fill(dc, RECT { left: x0, top: inner.top + y, right: x1, bottom: inner.top + y + 1 }, rgb(mix(18, 6), mix(138, 112), mix(18, 6)));
+            let t = ui.spin.fract();
+            let eased = if t < 0.6 { let x = t / 0.6; x * x * (3.0 - 2.0 * x) } else { 1.0 };
+            draw_image(dc, &LOGO, w as f32 / 2.0, panel as f32 / 2.0, sc(250) as f32, (ui.spin.floor() + eased) * 90.0);
+            let bar = RECT { left: 0, top: panel, right: w, bottom: panel + sc(4) };
+            fill(dc, bar, rgb(57, 59, 61));
+            let (x0, x1) = if ui.progress >= 0 {
+                (0, w * ui.progress.min(100) / 100)
+            } else {
+                let x = (w as f32 * ui.marquee) as i32;
+                (x.max(0), (x + w * 28 / 100).min(w))
+            };
+            if x1 > x0 {
+                fill(dc, RECT { left: x0, top: bar.top, right: x1, bottom: bar.bottom }, TEXT);
             }
         }
-        let pen = CreatePen(PS_SOLID, 1, rgb(188, 188, 188));
-        let old_pen = SelectObject(dc, pen);
-        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        Rectangle(dc, bar.left, bar.top, bar.right, bar.bottom);
-        SelectObject(dc, old_pen);
+
+        let foot = panel + sc(4);
+        draw_image(dc, &WORDMARK, sc(30 + 50) as f32, ((foot + h) / 2) as f32, sc(100) as f32, 0.0);
+        if !ui.success {
+            draw_text(dc, &ui.status, RECT { left: sc(140), top: foot, right: w - sc(110), bottom: h }, font(13, 400, "Segoe UI"), MUTED);
+        }
+        let b = ok_button();
+        let brush = CreateSolidBrush(match (ui.success, ui.hover_ok) {
+            (true, false) => rgb(51, 95, 255),
+            (true, true) => rgb(87, 124, 255),
+            (false, false) => rgb(57, 59, 61),
+            (false, true) => rgb(78, 80, 83),
+        });
+        let old_brush = SelectObject(dc, brush);
+        let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, b.left, b.top, b.right + 1, b.bottom + 1, sc(8), sc(8));
         SelectObject(dc, old_brush);
-        DeleteObject(pen);
+        SelectObject(dc, old_pen);
+        DeleteObject(brush);
+        draw_text(dc, if ui.success { "Ok" } else { "Cancel" }, b, font(15, 400, "Segoe UI"), TEXT);
     }
 }
 
 fn in_ok(lp: LPARAM) -> bool {
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
     let b = ok_button();
-    UI.lock().unwrap().success && x >= b.left && x < b.right && y >= b.top && y < b.bottom
+    x >= b.left && x < b.right && y >= b.top && y < b.bottom
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1032,10 +1119,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_TIMER if wp == TIMER_MARQUEE => {
             let mut ui = UI.lock().unwrap();
-            if ui.progress < 0 && !ui.success {
-                ui.marquee += 0.012;
-                if ui.marquee > 1.0 {
-                    ui.marquee = -0.28;
+            if !ui.success {
+                ui.spin += 16.0 / 1100.0;
+                if ui.progress < 0 {
+                    ui.marquee += 0.012;
+                    if ui.marquee > 1.0 {
+                        ui.marquee = -0.28;
+                    }
                 }
                 InvalidateRect(h, null(), 0);
             }
@@ -1103,8 +1193,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let preview = args.iter().any(|a| a == "--preview");
+    let player = args.iter().any(|a| a == "--player");
     let job = if preview { None } else { args.first().and_then(|a| parse_link(a)) };
-    let success = if preview { args.iter().any(|a| a == "--done") } else { job.is_none() };
+    let success = preview && args.iter().any(|a| a == "--done");
 
     if !preview {
         ensure_existence();
@@ -1150,7 +1241,8 @@ fn main() {
             thread::spawn(remove_old_guard);
             match job {
                 Some(job) => drop(thread::spawn(move || launch(job))),
-                None => drop(SetTimer(h, TIMER_POLL, 300, None)),
+                None if player => drop(thread::spawn(open_player)),
+                None => drop(thread::spawn(setup)),
             }
         }
 
