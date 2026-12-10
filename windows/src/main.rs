@@ -33,7 +33,7 @@ const EXE_ALIAS: &str = "OkakiiPlayerBeta.exe";
 const STUDIO_YEAR: &str = "Studio2026";
 const STUDIO_EXE: &str = "RobloxStudioBeta.exe";
 // Bump together with OkakiiLauncher.version on the site whenever a new launcher ships.
-const LAUNCHER_VERSION: i32 = 24;
+const LAUNCHER_VERSION: i32 = 25;
 const UPDATED_FLAG: &str = "--updated";
 // Bump when the site starts serving fixed versions of assets players may already have cached.
 const ASSET_CACHE_EPOCH: &str = "1";
@@ -1086,9 +1086,6 @@ fn paint(dc: HDC, w: i32, h: i32) {
 
         let foot = panel + sc(4);
         draw_image(dc, &WORDMARK, sc(30 + 50) as f32, ((foot + h) / 2) as f32, sc(100) as f32, 0.0);
-        {
-            draw_text(dc, &ui.status, RECT { left: sc(140), top: foot, right: w - sc(110), bottom: h }, font(13, 400, "Segoe UI"), MUTED);
-        }
         let b = ok_button();
         let brush = CreateSolidBrush(if ui.hover_ok { rgb(78, 80, 83) } else { rgb(57, 59, 61) });
         let old_brush = SelectObject(dc, brush);
