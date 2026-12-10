@@ -33,7 +33,7 @@ const EXE_ALIAS: &str = "OkakiiPlayerBeta.exe";
 const STUDIO_YEAR: &str = "Studio2026";
 const STUDIO_EXE: &str = "RobloxStudioBeta.exe";
 // Bump together with OkakiiLauncher.version on the site whenever a new launcher ships.
-const LAUNCHER_VERSION: i32 = 25;
+const LAUNCHER_VERSION: i32 = 26;
 const UPDATED_FLAG: &str = "--updated";
 // Bump when the site starts serving fixed versions of assets players may already have cached.
 const ASSET_CACHE_EPOCH: &str = "1";
@@ -635,18 +635,70 @@ fn run_host_patcher() {
     if fs::write(&tmp, HOST_PATCHER_PS1).is_err() {
         return;
     }
-    let _ = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-            &tmp.to_string_lossy(),
-        ])
-        .creation_flags(0x00000008 | 0x08000000)
-        .spawn();
+    let log = fs::File::create(env::temp_dir().join("OkakiiHostPatch.log")).ok();
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        &tmp.to_string_lossy(),
+    ])
+    .creation_flags(0x00000008 | 0x08000000);
+    if let Some(f) = log.and_then(|f| f.try_clone().ok().map(|g| (f, g))) {
+        cmd.stdout(f.0).stderr(f.1);
+    }
+    let _ = cmd.spawn();
+}
+
+const TELEMETRY_MAX: usize = 512 * 1024;
+
+fn tail_from(path: &Path, from: u64) -> Option<String> {
+    let b = fs::read(path).ok()?;
+    let start = (from as usize).min(b.len()).max(b.len().saturating_sub(TELEMETRY_MAX));
+    let text = String::from_utf8_lossy(&b[start..]).into_owned();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn newest_client_log(since: SystemTime) -> Option<PathBuf> {
+    let dir = PathBuf::from(env::var_os("LOCALAPPDATA")?).join("Roblox").join("logs");
+    fs::read_dir(dir).ok()?.flatten()
+        .filter(|e| { let n = e.file_name().to_string_lossy().to_string(); n.ends_with(".log") && !n.contains("CrashHandler") })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .filter(|(m, _)| *m >= since)
+        .max_by_key(|(m, _)| *m)
+        .map(|(_, p)| p)
+}
+
+// Only players who chose Consent on the site upload; the server drops anything else anyway.
+fn upload_telemetry(job: &Job, since: SystemTime, guard_log_start: u64) {
+    let cookie = format!(".ROBLOSECURITY={}", job.ticket);
+    let consent = ureq::get(&format!("{BASE_URL}/guard/v1/telemetry/consent"))
+        .timeout(Duration::from_secs(5))
+        .set("Cookie", &cookie)
+        .call()
+        .ok()
+        .and_then(|r| r.into_string().ok())
+        .is_some_and(|b| b.contains("\"consent\":true"));
+    if !consent {
+        return;
+    }
+    let tmp = env::temp_dir();
+    let logs = [
+        ("anticheat", tail_from(&tmp.join("OkakiiGuard.log"), guard_log_start)),
+        ("patcher", tail_from(&tmp.join("OkakiiHostPatch.log"), 0)),
+        ("client", newest_client_log(since).and_then(|p| tail_from(&p, 0))),
+    ];
+    for (source, text) in logs {
+        let Some(text) = text else { continue };
+        let _ = ureq::post(&format!("{BASE_URL}/guard/v1/telemetry?source={source}&year={}&place={}", job.year, job.place))
+            .timeout(Duration::from_secs(20))
+            .set("Cookie", &cookie)
+            .set("Content-Type", "text/plain; charset=utf-8")
+            .send_string(&text);
+    }
 }
 
 fn base64(data: &[u8]) -> String {
@@ -842,6 +894,8 @@ fn launch_client(job: &Job, exe: &Path) {
         seed_2026_client_settings(client_dir);
     }
 
+    let started = SystemTime::now();
+    let guard_log_start = fs::metadata(env::temp_dir().join("OkakiiGuard.log")).map(|m| m.len()).unwrap_or(0);
     let mut child = match Command::new(exe).raw_arg(args).current_dir(client_dir).spawn() {
         Ok(c) => c,
         Err(_) => return error_and_close("Failed to launch the client."),
@@ -860,6 +914,7 @@ fn launch_client(job: &Job, exe: &Path) {
         }
         thread::sleep(Duration::from_secs(4));
     }
+    upload_telemetry(job, started, guard_log_start);
     close();
 }
 
@@ -1037,7 +1092,6 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 
 const BG: COLORREF = rgb(25, 27, 29);
 const TEXT: COLORREF = rgb(247, 247, 248);
-const MUTED: COLORREF = rgb(160, 162, 166);
 
 // Draws an image fitted into a box of `size` around (cx, cy), turned by `angle` degrees.
 unsafe fn draw_image(dc: HDC, slot: &AtomicUsize, cx: f32, cy: f32, size: f32, angle: f32) {
