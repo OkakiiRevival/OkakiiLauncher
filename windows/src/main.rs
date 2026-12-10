@@ -33,7 +33,7 @@ const EXE_ALIAS: &str = "OkakiiPlayerBeta.exe";
 const STUDIO_YEAR: &str = "Studio2026";
 const STUDIO_EXE: &str = "RobloxStudioBeta.exe";
 // Bump together with OkakiiLauncher.version on the site whenever a new launcher ships.
-const LAUNCHER_VERSION: i32 = 23;
+const LAUNCHER_VERSION: i32 = 24;
 const UPDATED_FLAG: &str = "--updated";
 // Bump when the site starts serving fixed versions of assets players may already have cached.
 const ASSET_CACHE_EPOCH: &str = "1";
@@ -1008,6 +1008,11 @@ fn ok_button() -> RECT {
 }
 
 fn draw_text(dc: HDC, text: &str, mut r: RECT, f: HFONT, color: COLORREF) {
+    // An empty Vec's dangling pointer crashes DrawTextW in user32 (v23).
+    if text.is_empty() {
+        unsafe { DeleteObject(f) };
+        return;
+    }
     unsafe {
         let old = SelectObject(dc, f);
         SetTextColor(dc, color);
