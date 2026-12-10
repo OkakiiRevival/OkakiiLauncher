@@ -33,7 +33,7 @@ const EXE_ALIAS: &str = "OkakiiPlayerBeta.exe";
 const STUDIO_YEAR: &str = "Studio2026";
 const STUDIO_EXE: &str = "RobloxStudioBeta.exe";
 // Bump together with OkakiiLauncher.version on the site whenever a new launcher ships.
-const LAUNCHER_VERSION: i32 = 22;
+const LAUNCHER_VERSION: i32 = 23;
 const UPDATED_FLAG: &str = "--updated";
 // Bump when the site starts serving fixed versions of assets players may already have cached.
 const ASSET_CACHE_EPOCH: &str = "1";
@@ -807,7 +807,7 @@ fn close_running_client(exe: &Path) {
 }
 
 fn launch_client(job: &Job, exe: &Path) {
-    set_status("Starting Okakii ...");
+    set_status("");
     let year_flag = match job.year {
         "2026" | "2021" | "2020" | "2018" => format!("&{}=true", job.year),
         _ => String::new(),
@@ -971,7 +971,7 @@ fn start_player() {
 Expected:
 {}", exe.display()));
     }
-    set_status("Starting Okakii ...");
+    set_status("");
     run_host_patcher();
     let dir = exe.parent().unwrap_or(Path::new("."));
     seed_2026_client_settings(dir);
