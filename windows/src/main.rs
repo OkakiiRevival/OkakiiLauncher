@@ -33,7 +33,7 @@ const EXE_ALIAS: &str = "OkakiiPlayerBeta.exe";
 const STUDIO_YEAR: &str = "Studio2026";
 const STUDIO_EXE: &str = "RobloxStudioBeta.exe";
 // Bump together with OkakiiLauncher.version on the site whenever a new launcher ships.
-const LAUNCHER_VERSION: i32 = 26;
+const LAUNCHER_VERSION: i32 = 27;
 const UPDATED_FLAG: &str = "--updated";
 // Bump when the site starts serving fixed versions of assets players may already have cached.
 const ASSET_CACHE_EPOCH: &str = "1";
@@ -871,10 +871,14 @@ fn launch_client(job: &Job, exe: &Path) {
     // documents (see the placelauncherurl/-b/--rloc/--gloc/--deeplink format string), and
     // --deeplink roblox://experiences/start?placeid=... is what makes Play work.
     let launchtime = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let args = format!(
-        "-t \"{}\" --launchtime={} -j \"{join}\" -b 1795828549420021 --rloc en_us --gloc en_us --deeplink \"roblox://experiences/start?placeid={}&launchtime={}\" -a \"{BASE_URL}/Login/Negotiate.ashx\"",
-        job.ticket, launchtime, job.place, launchtime
-    );
+    let args = match job.year {
+        // This engine quits on any option it doesn't know, so it only gets the ones from its own time.
+        "2017" => format!("--play -a \"{BASE_URL}/Login/Negotiate.ashx\" -t \"{}\" -j \"{join}\" -b 0", job.ticket),
+        _ => format!(
+            "-t \"{}\" --launchtime={} -j \"{join}\" -b 1795828549420021 --rloc en_us --gloc en_us --deeplink \"roblox://experiences/start?placeid={}&launchtime={}\" -a \"{BASE_URL}/Login/Negotiate.ashx\"",
+            job.ticket, launchtime, job.place, launchtime
+        ),
+    };
     let client_dir = exe.parent().unwrap_or(Path::new("."));
 
     // The C++ prefetch URL is a literal apis.roblox.com that the engine's BaseUrl rewrite
