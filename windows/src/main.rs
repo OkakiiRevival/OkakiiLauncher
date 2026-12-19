@@ -528,8 +528,8 @@ fn focus_game_window(pid: u32) {
 // The patcher itself is the tested PowerShell implementation, embedded here so nothing has
 // to be shipped alongside the exe.
 const HOST_PATCHER_PS1: &str = "param(
-    [string]$Search = 'roblox.com',
-    [string]$Replace = 'okakii.lol',
+    [string]$Search = 'apis.roblox.com/discovery-api',
+    [string]$Replace = 'apis.okakii.lol/discovery-api',
     [int]$StopAfter = 400,
     [int]$RepeatSeconds = 25
 )
@@ -543,8 +543,10 @@ const HOST_PATCHER_PS1: &str = "param(
 #
 # This patches the running process instead of the binary (patching the .exe
 # or its Hyperion loader DLL makes the process abort with 0xC0000409 instead, because
-# Byfron checks its own image). Both strings are 10 bytes, so this is an in-place,
-# same-length overwrite: no terminator or length table is disturbed.
+# Byfron checks its own image). Both strings are the same length, so this is an in-place,
+# same-length overwrite: no terminator or length table is disturbed. Only this one URL is
+# matched: every roblox.com in memory also hits loaded Luau bytecode, whose CorePackages
+# then fail to load as \"bytecode corrupted\" (chat, joins and Home broke at random).
 #
 # The player re-spawns itself after the bootstrapper stage, so every pass targets whatever
 # RobloxPlayerBeta processes exist at that moment, and we keep re-patching for a while so a
@@ -689,7 +691,7 @@ fn run_host_patcher() {
         "-File",
         &tmp.to_string_lossy(),
         "-Replace",
-        DOMAIN,
+        &format!("apis.{DOMAIN}/discovery-api"),
     ])
     .creation_flags(0x00000008 | 0x08000000);
     if let Some(f) = log.and_then(|f| f.try_clone().ok().map(|g| (f, g))) {
