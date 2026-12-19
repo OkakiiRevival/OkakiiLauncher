@@ -72,6 +72,25 @@ struct Job {
     server: String,
 }
 
+fn http() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        // A test build (OKAKII_TEST_CA=<pem file>) also trusts the local test site's own CA.
+        let Some(ca) = option_env!("OKAKII_TEST_CA") else { return ureq::Agent::new() };
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let mut roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        for cert in CertificateDer::pem_file_iter(ca).into_iter().flatten().flatten() {
+            let _ = roots.add(cert);
+        }
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("tls")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        ureq::AgentBuilder::new().tls_config(std::sync::Arc::new(tls)).build()
+    })
+}
+
 fn okakii_dir() -> PathBuf {
     PathBuf::from(env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Okakii")
 }
@@ -172,14 +191,14 @@ fn parse_link(link: &str) -> Option<Job> {
     if place.is_empty() || !place.bytes().all(|c| c.is_ascii_digit()) || !ok_ticket {
         return None;
     }
-    let year = if year == "2023" { "2023" } else { "2026" };
+    let year = match year.as_str() { "2017" => "2017", "2018" => "2018", "2020" => "2020", "2021" => "2021", "2023" => "2023", _ => "2026" };
     Some(Job { place, ticket, year, server })
 }
 
 // The link only carries a ticket that works once and for a few minutes, so a link left in a browser's
 // history or a log signs nobody in.
 fn redeem_ticket(ticket: &str) -> Option<String> {
-    let response = ureq::post(&format!("https://auth.{DOMAIN}/v1/authentication-ticket/redeem"))
+    let response = http().post(&format!("https://auth.{DOMAIN}/v1/authentication-ticket/redeem"))
         .timeout(Duration::from_secs(15))
         .set("Content-Type", "application/json")
         .send_string(&format!("{{\"authenticationTicket\":\"{}\"}}", ticket.replace('\\', "")))
@@ -194,12 +213,12 @@ fn session_from_cookie(cookie: &str) -> Option<String> {
 }
 
 fn get_text(url: &str, timeout: Duration) -> Option<String> {
-    let body = ureq::get(url).timeout(timeout).call().ok()?.into_string().ok()?;
+    let body = http().get(url).timeout(timeout).call().ok()?.into_string().ok()?;
     Some(body.trim().to_string())
 }
 
 fn download(url: &str, dest: &Path, show_progress: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let resp = ureq::get(url).call()?;
+    let resp = http().get(url).call()?;
     let total: u64 = resp.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut reader = resp.into_reader();
     let mut file = io::BufWriter::with_capacity(1 << 20, fs::File::create(dest)?);
@@ -454,7 +473,7 @@ fn ensure_guard(remote: Option<String>) {
 // Flag the PC session first: if the guard is deleted or fails to start, the server's heartbeat
 // check kicks the player instead of treating them like a mobile/Mac player.
 fn start_guard(job: &Job, game_pid: u32, client_dir: &Path) {
-    let _ = ureq::post(&format!("https://www.{DOMAIN}/guard/v1/pc-session"))
+    let _ = http().post(&format!("https://www.{DOMAIN}/guard/v1/pc-session"))
         .timeout(Duration::from_secs(5))
         .set("Content-Type", "application/json")
         .set("Cookie", &format!(".ROBLOSECURITY={}", job.ticket))
@@ -701,7 +720,7 @@ fn newest_client_log(since: SystemTime) -> Option<PathBuf> {
 // Only players who chose Consent on the site upload; the server drops anything else anyway.
 fn upload_telemetry(job: &Job, since: SystemTime, guard_log_start: u64) {
     let cookie = format!(".ROBLOSECURITY={}", job.ticket);
-    let consent = ureq::get(&format!("https://www.{DOMAIN}/guard/v1/telemetry/consent"))
+    let consent = http().get(&format!("https://www.{DOMAIN}/guard/v1/telemetry/consent"))
         .timeout(Duration::from_secs(5))
         .set("Cookie", &cookie)
         .call()
@@ -719,7 +738,7 @@ fn upload_telemetry(job: &Job, since: SystemTime, guard_log_start: u64) {
     ];
     for (source, text) in logs {
         let Some(text) = text else { continue };
-        let _ = ureq::post(&format!("https://www.{DOMAIN}/guard/v1/telemetry?source={source}&year={}&place={}", job.year, job.place))
+        let _ = http().post(&format!("https://www.{DOMAIN}/guard/v1/telemetry?source={source}&year={}&place={}", job.year, job.place))
             .timeout(Duration::from_secs(20))
             .set("Cookie", &cookie)
             .set("Content-Type", "text/plain; charset=utf-8")
@@ -832,7 +851,7 @@ fn seed_2026_client_settings(client_dir: &Path) {
 }
 
 fn seed_app_storage(ticket: &str) {
-    let Some(body) = ureq::get(&format!("https://www.{DOMAIN}/apisite/users/v1/users/authenticated"))
+    let Some(body) = http().get(&format!("https://users.{DOMAIN}/v1/users/authenticated/app-launch-info"))
         .set("Cookie", &format!(".ROBLOSECURITY={ticket}"))
         .timeout(Duration::from_secs(8))
         .call()
@@ -851,7 +870,12 @@ fn seed_app_storage(ticket: &str) {
     let mut pairs = flat_json_pairs(&fs::read_to_string(&path).unwrap_or_default());
     // The app's account picker would offer (and fall back to) whoever was signed in before.
     pairs.retain(|(k, _)| k != "PreviousAccountsList");
-    for (k, v) in [("UserId", id), ("Username", name), ("DisplayName", display), ("CredentialValue", name)] {
+    // The 0.562 app stays on its loading screen until it also knows these.
+    let membership = json_field(&body, "membershipType").unwrap_or("0");
+    let under13 = json_field(&body, "isUnder13").unwrap_or("false");
+    let country = json_field(&body, "countryCode").unwrap_or("US");
+    for (k, v) in [("UserId", id), ("Username", name), ("DisplayName", display), ("CredentialValue", name),
+        ("Membership", membership), ("IsUnder13", under13), ("CountryCode", country)] {
         match pairs.iter_mut().find(|(pk, _)| pk == k) {
             Some(p) => p.1 = v.to_string(),
             None => pairs.push((k.to_string(), v.to_string())),
@@ -888,6 +912,15 @@ fn client_args(job: &Job, launchtime: u64) -> String {
     let Job { place, ticket, server, .. } = job;
     if job.year == "2023" {
         return format!("--app --deeplink \"roblox://placeId={place}{server}\"");
+    }
+    if matches!(job.year, "2017" | "2018" | "2020" | "2021") {
+        let join = format!("https://www.{DOMAIN}/Game/PlaceLauncher.ashx?request=RequestGame&placeId={place}&year={}{server}", job.year);
+        let auth = format!("https://www.{DOMAIN}/Login/Negotiate.ashx");
+        return if job.year == "2017" {
+            format!("--play -a \"{auth}\" -t \"{ticket}\" -j \"{join}\" -b 0")
+        } else {
+            format!("-t \"{ticket}\" --launchtime={launchtime} -j \"{join}\" -b 1795828549420021 --rloc en_us --gloc en_us -a \"{auth}\"")
+        };
     }
     let join = format!("https://www.{DOMAIN}/game/PlaceLauncher.ashx?placeid={place}{server}");
     // The 2026 client only enters the join flow when it is handed a deep link; passing
@@ -929,6 +962,49 @@ fn hosts_2023(data: &[u8]) -> Vec<(usize, usize)> {
 }
 
 fn patch_2023_hosts(child: &std::process::Child) -> bool {
+    let mut value = DOMAIN.as_bytes().to_vec();
+    value.resize(14, 0);
+    patch_image(child, |data| hosts_2023(data).into_iter().map(|(at, len)| (at, value[..len].to_vec())).collect(), 14)
+}
+
+// The 2021 client checks join scripts with the key it was built with, which leaked with the old source.
+// Its exe is packed, so ours replaces it in the running process, and our domain replaces okakii.lol.
+const KEY_2048: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6Ym35An4VwUoOKRK+4LITVG7TeyigmCNb3Er1Rxm2bRzx3o0izomsgEby0ZAhXEnjjmoW/p/+MysDB27E6GT5TdZ2p7rs1azP5ZykKmlMWIezMhT6VCYP+aPRkDgFJQdeUj0+G9jpBaCCFf5rzvnVa1WUfv8Qo9WMYHbTLYYnLuxNqo6e1lcizXJdgaXUUImN+zJkMQnnJ/F0bcYswlXq0+hRNTKVu75pVy0DoRs9lizpbS8u29JIp/+TmX1op41XDQNIbC25OaX4dyTWFm+iln+gBWudMaICET3JSTeFaUFg++XIHSlRSHOqc3LNEdjQir0ciYDecWaiRSYh6cUzwIDAQAB";
+const KEY_PREFIX: &[u8] = b"MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA";
+
+fn keys_2021(data: &[u8]) -> Vec<(usize, Vec<u8>)> {
+    let mut hits = Vec::new();
+    let mut at = 0;
+    while let Some(i) = data[at..].windows(KEY_PREFIX.len()).position(|w| w == KEY_PREFIX).map(|i| i + at) {
+        // Same length as ours; line breaks stay where they are.
+        let mut ours = KEY_2048.bytes();
+        let mut new = Vec::new();
+        for &c in &data[i..] {
+            if c == b'\r' || c == b'\n' { new.push(c); continue; }
+            match ours.next() { Some(o) => new.push(o), None => break }
+        }
+        if ours.next().is_none() && new != data[i..i + new.len()] {
+            hits.push((i, new));
+        }
+        at = i + 1;
+    }
+    if DOMAIN.len() == 10 && DOMAIN != "okakii.lol" {
+        let mut at = 0;
+        while let Some(i) = data[at..].windows(10).position(|w| w == b"okakii.lol").map(|i| i + at) {
+            hits.push((i, DOMAIN.as_bytes().to_vec()));
+            at = i + 1;
+        }
+    }
+    hits
+}
+
+fn patch_2021(child: &std::process::Child) -> bool {
+    patch_image(child, keys_2021, KEY_2048.len())
+}
+
+// Waits for the packed exe to unpack, then writes each (offset, bytes) that `find` returns into its data.
+// Done once a write at least `done_len` long went in and nothing new turned up for 3 seconds.
+fn patch_image(child: &std::process::Child, find: impl Fn(&[u8]) -> Vec<(usize, Vec<u8>)>, done_len: usize) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::{Diagnostics::Debug::*, Memory::*};
     #[link(name = "ntdll")]
@@ -937,8 +1013,6 @@ fn patch_2023_hosts(child: &std::process::Child) -> bool {
         fn NtResumeProcess(process: HANDLE) -> i32;
     }
     let process = child.as_raw_handle() as HANDLE;
-    let mut value = DOMAIN.as_bytes().to_vec();
-    value.resize(14, 0);
     let started = std::time::Instant::now();
     let mut trusted = None;
     // The strings appear over a few hundred milliseconds, so keep looking for a while after the first.
@@ -962,19 +1036,20 @@ fn patch_2023_hosts(child: &std::process::Child) -> bool {
             let mut buf = vec![0u8; size];
             let mut got = 0usize;
             unsafe { ReadProcessMemory(process, base as _, buf.as_mut_ptr() as _, size, &mut got) };
-            let hits = hosts_2023(&buf[..got]);
+            let hits = find(&buf[..got]);
             if hits.is_empty() {
                 continue;
             }
             unsafe { NtSuspendProcess(process) };
-            for (offset, len) in hits {
+            for (offset, value) in hits {
+                let len = value.len();
                 let to = (base + offset) as *mut core::ffi::c_void;
                 let mut old = 0;
                 unsafe {
                     if VirtualProtectEx(process, to, len, PAGE_READWRITE, &mut old) != 0 {
                         let ok = WriteProcessMemory(process, to, value.as_ptr() as _, len, null_mut()) != 0;
                         VirtualProtectEx(process, to, len, old, &mut old);
-                        if ok && len == 14 {
+                        if ok && len >= done_len {
                             trusted = Some(std::time::Instant::now());
                         }
                     }
@@ -1015,6 +1090,10 @@ fn launch_client(job: &Job, exe: &Path) {
     if job.year == "2023" && !patch_2023_hosts(&child) {
         let _ = child.kill();
         return error_and_close("The 2023 client could not be started. Try again.");
+    }
+    if job.year == "2021" && !patch_2021(&child) {
+        let _ = child.kill();
+        return error_and_close("The 2021 client could not be started. Try again.");
     }
     start_guard(job, pid, client_dir);
     focus_game_window(pid);
@@ -1429,6 +1508,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn swaps_the_2021_key_keeping_line_breaks() {
+        let old: String = KEY_2048.chars().rev().collect::<String>().replacen(&KEY_2048[..10], "", 0);
+        let mut text = KEY_PREFIX.to_vec();
+        text.extend(old.bytes().skip(KEY_PREFIX.len()).take(20));
+        text.push(b'\n');
+        text.extend(old.bytes().skip(KEY_PREFIX.len() + 20).take(KEY_2048.len() - KEY_PREFIX.len() - 20));
+        let data = [b"xx".as_slice(), &text, b"\0rest"].concat();
+        let hits = keys_2021(&data);
+        assert_eq!(hits.len(), 1);
+        let (at, new) = &hits[0];
+        assert_eq!((*at, new.len()), (2, KEY_2048.len() + 1));
+        assert_eq!(new[KEY_PREFIX.len() + 20], b'\n');
+        assert_eq!(new.iter().filter(|c| **c != b'\n').copied().collect::<Vec<_>>(), KEY_2048.as_bytes());
+        assert!(keys_2021(&[b"xx".as_slice(), &new, b"\0"].concat()).is_empty());
+    }
+
+    #[test]
     fn app_storage_pairs_round_trip() {
         let p = flat_json_pairs(r#"{"UserId":"-1", "Stats":"{\"a\":1}","Username":""}"#);
         assert_eq!(p, vec![("UserId".into(), "-1".into()), ("Stats".into(), r#"{\"a\":1}"#.into()), ("Username".into(), "".into())]);
@@ -1442,7 +1538,8 @@ mod tests {
         let j = parse_link("okakiiclient://join?place=1818&ticket=abc%7C123&year=2023/").unwrap();
         assert_eq!((j.place.as_str(), j.ticket.as_str(), j.year), ("1818", "abc|123", "2023"));
         assert_eq!(client_args(&j, 5), "--app --deeplink \"roblox://placeId=1818\"");
-        assert_eq!(parse_link("OKAKIICLIENT://x?place=1&ticket=t&year=2018").unwrap().year, "2026");
+        assert_eq!(parse_link("OKAKIICLIENT://x?place=1&ticket=t&year=2018").unwrap().year, "2018");
+        assert_eq!(parse_link("okakiiclient://x?place=1&ticket=t&year=1999").unwrap().year, "2026");
         let j = parse_link("okakiiclient://join?place=1818&ticket=t&linkCode=ab-1&year=2026").unwrap();
         assert!(client_args(&j, 5).contains("experiences/start?placeid=1818&linkCode=ab-1&launchtime=5"));
     }

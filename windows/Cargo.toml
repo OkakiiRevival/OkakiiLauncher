@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "okakii-launcher"
 version = "11.0.0"
 edition = "2021"
@@ -9,6 +9,8 @@ path = "src/main.rs"
 
 [dependencies]
 ureq = "2.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
