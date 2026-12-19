@@ -1,4 +1,4 @@
-﻿#![windows_subsystem = "windows"]
+#![windows_subsystem = "windows"]
 
 use std::{
     env, fs,
@@ -23,8 +23,13 @@ use windows_sys::Win32::{
 };
 
 const SCHEME: &str = "okakiiclient";
-const BASE_URL: &str = "https://www.okakii.lol";
-const DOWNLOAD_BASE: &str = "https://okakii.lol/download";
+// OKAKII_DOMAIN at build time makes a launcher for a test site. It has to be 10 characters, like
+// roblox.com and okakii.lol, because it is written over those in the running client (localho.st works).
+const DOMAIN: &str = match option_env!("OKAKII_DOMAIN") {
+    Some(d) => d,
+    None => "okakii.lol",
+};
+const _: () = assert!(DOMAIN.len() == 10);
 // The 2026 client only runs under its real name: RobloxPlayerBeta.dll is Hyperion and it
 // checks the host process name, so OkakiiPlayerBeta.exe dies before it even writes a log.
 // Both names ship in every client zip, so prefer the real one and fall back to the alias.
@@ -33,7 +38,7 @@ const EXE_ALIAS: &str = "OkakiiPlayerBeta.exe";
 const STUDIO_YEAR: &str = "Studio2026";
 const STUDIO_EXE: &str = "RobloxStudioBeta.exe";
 // Bump together with OkakiiLauncher.version on the site whenever a new launcher ships.
-const LAUNCHER_VERSION: i32 = 27;
+const LAUNCHER_VERSION: i32 = 28;
 const UPDATED_FLAG: &str = "--updated";
 // Bump when the site starts serving fixed versions of assets players may already have cached.
 const ASSET_CACHE_EPOCH: &str = "1";
@@ -60,8 +65,11 @@ static PRODUCT: Mutex<&str> = Mutex::new("Okakii");
 
 struct Job {
     place: String,
+    // In the link: a one-time sign-in ticket. From redeem_ticket on: this player's client session.
     ticket: String,
     year: &'static str,
+    // Deep link parameters for one server or a private server.
+    server: String,
 }
 
 fn okakii_dir() -> PathBuf {
@@ -143,7 +151,7 @@ fn parse_link(link: &str) -> Option<Job> {
     if !link.get(..scheme.len())?.eq_ignore_ascii_case(&scheme) {
         return None;
     }
-    let (mut place, mut ticket, mut year) = (String::new(), String::new(), String::new());
+    let (mut place, mut ticket, mut year, mut server) = (String::new(), String::new(), String::new(), String::new());
     for kv in link.split_once('?')?.1.split('&') {
         let Some((k, v)) = kv.split_once('=') else { continue };
         let v = percent_decode(v.trim_end_matches('/'));
@@ -151,6 +159,12 @@ fn parse_link(link: &str) -> Option<Job> {
             "place" => place = v,
             "ticket" => ticket = v,
             "year" => year = v,
+            "gameInstanceId" | "accessCode" | "linkCode" if !v.is_empty() => {
+                if v.len() > 64 || !v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+                    return None;
+                }
+                server.push_str(&format!("&{k}={v}"));
+            }
             _ => {}
         }
     }
@@ -158,15 +172,25 @@ fn parse_link(link: &str) -> Option<Job> {
     if place.is_empty() || !place.bytes().all(|c| c.is_ascii_digit()) || !ok_ticket {
         return None;
     }
-    let year = match year.as_str() {
-        "2026" => "2026",
-        "2021" => "2021",
-        "2020" => "2020",
-        "2018" => "2018",
-        "2015" => "2015",
-        _ => "2017",
-    };
-    Some(Job { place, ticket, year })
+    let year = if year == "2023" { "2023" } else { "2026" };
+    Some(Job { place, ticket, year, server })
+}
+
+// The link only carries a ticket that works once and for a few minutes, so a link left in a browser's
+// history or a log signs nobody in.
+fn redeem_ticket(ticket: &str) -> Option<String> {
+    let response = ureq::post(&format!("https://auth.{DOMAIN}/v1/authentication-ticket/redeem"))
+        .timeout(Duration::from_secs(15))
+        .set("Content-Type", "application/json")
+        .send_string(&format!("{{\"authenticationTicket\":\"{}\"}}", ticket.replace('\\', "")))
+        .ok()?;
+    response.all("set-cookie").iter().find_map(|c| session_from_cookie(c))
+}
+
+fn session_from_cookie(cookie: &str) -> Option<String> {
+    let value = cookie.strip_prefix(".ROBLOSECURITY=")?.split(';').next()?;
+    let ok = !value.is_empty() && value.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '&' | '#'));
+    ok.then(|| value.to_string())
 }
 
 fn get_text(url: &str, timeout: Duration) -> Option<String> {
@@ -323,7 +347,7 @@ fn try_self_update() -> bool {
     if args.iter().any(|a| a == UPDATED_FLAG) {
         return false;
     }
-    let Some(remote) = get_text(&format!("{DOWNLOAD_BASE}/OkakiiLauncher.version"), Duration::from_secs(5))
+    let Some(remote) = get_text(&format!("https://{DOMAIN}/download/OkakiiLauncher.version"), Duration::from_secs(5))
         .and_then(|t| t.parse::<i32>().ok())
         .filter(|&v| v > LAUNCHER_VERSION)
     else {
@@ -334,7 +358,7 @@ fn try_self_update() -> bool {
     let fresh = launcher.with_file_name("OkakiiLauncher.new.exe");
     let old = launcher.with_file_name("OkakiiLauncher.old.exe");
     let swap = || -> io::Result<()> {
-        download(&format!("{DOWNLOAD_BASE}/OkakiiLauncher.exe?v={remote}"), &fresh, false).map_err(|e| io::Error::other(e.to_string()))?;
+        download(&format!("https://{DOMAIN}/download/OkakiiLauncher.exe?v={remote}"), &fresh, false).map_err(|e| io::Error::other(e.to_string()))?;
         let _ = fs::remove_file(&old);
         let moved_old = launcher.exists() && fs::rename(&launcher, &old).is_ok();
         if let Err(e) = fs::rename(&fresh, &launcher) {
@@ -374,7 +398,7 @@ fn install_client(year: &str, version: Option<&str>) -> Result<(), Box<dyn std::
     set_progress(0);
     fs::create_dir_all(clients_root())?;
     let v = version.map(str::to_string).unwrap_or_else(|| ticks().to_string());
-    let url = format!("{DOWNLOAD_BASE}/OkakiiClient{year}.zip?v={}", percent_encode(&v));
+    let url = format!("https://{DOMAIN}/download/OkakiiClient{year}.zip?v={}", percent_encode(&v));
     let tmp = env::temp_dir().join(format!("OkakiiClient{year}.{:x}.zip", ticks()));
     let result = download(&url, &tmp, true).and_then(|_| {
         set_status(format!("Installing {product} ..."));
@@ -403,7 +427,7 @@ fn clear_stale_asset_cache() {
 }
 
 fn guard_version() -> Option<String> {
-    get_text(&format!("{DOWNLOAD_BASE}/OkakiiGuard.version?t={}", ticks()), Duration::from_secs(5))
+    get_text(&format!("https://{DOMAIN}/download/OkakiiGuard.version?t={}", ticks()), Duration::from_secs(5))
 }
 
 fn ensure_guard(remote: Option<String>) {
@@ -418,7 +442,7 @@ fn ensure_guard(remote: Option<String>) {
     let tmp = dir.join("OkakiiGuard.exe.new");
     let _ = (|| -> Result<(), Box<dyn std::error::Error>> {
         fs::create_dir_all(&dir)?;
-        download(&format!("{DOWNLOAD_BASE}/OkakiiGuard.exe?v={}", percent_encode(&remote)), &tmp, false)?;
+        download(&format!("https://{DOMAIN}/download/OkakiiGuard.exe?v={}", percent_encode(&remote)), &tmp, false)?;
         kill_all("OkakiiGuard.exe");
         fs::copy(&tmp, &exe)?;
         fs::remove_file(&tmp)?;
@@ -430,7 +454,7 @@ fn ensure_guard(remote: Option<String>) {
 // Flag the PC session first: if the guard is deleted or fails to start, the server's heartbeat
 // check kicks the player instead of treating them like a mobile/Mac player.
 fn start_guard(job: &Job, game_pid: u32, client_dir: &Path) {
-    let _ = ureq::post(&format!("{BASE_URL}/guard/v1/pc-session"))
+    let _ = ureq::post(&format!("https://www.{DOMAIN}/guard/v1/pc-session"))
         .timeout(Duration::from_secs(5))
         .set("Content-Type", "application/json")
         .set("Cookie", &format!(".ROBLOSECURITY={}", job.ticket))
@@ -645,6 +669,8 @@ fn run_host_patcher() {
         "Hidden",
         "-File",
         &tmp.to_string_lossy(),
+        "-Replace",
+        DOMAIN,
     ])
     .creation_flags(0x00000008 | 0x08000000);
     if let Some(f) = log.and_then(|f| f.try_clone().ok().map(|g| (f, g))) {
@@ -675,7 +701,7 @@ fn newest_client_log(since: SystemTime) -> Option<PathBuf> {
 // Only players who chose Consent on the site upload; the server drops anything else anyway.
 fn upload_telemetry(job: &Job, since: SystemTime, guard_log_start: u64) {
     let cookie = format!(".ROBLOSECURITY={}", job.ticket);
-    let consent = ureq::get(&format!("{BASE_URL}/guard/v1/telemetry/consent"))
+    let consent = ureq::get(&format!("https://www.{DOMAIN}/guard/v1/telemetry/consent"))
         .timeout(Duration::from_secs(5))
         .set("Cookie", &cookie)
         .call()
@@ -693,7 +719,7 @@ fn upload_telemetry(job: &Job, since: SystemTime, guard_log_start: u64) {
     ];
     for (source, text) in logs {
         let Some(text) = text else { continue };
-        let _ = ureq::post(&format!("{BASE_URL}/guard/v1/telemetry?source={source}&year={}&place={}", job.year, job.place))
+        let _ = ureq::post(&format!("https://www.{DOMAIN}/guard/v1/telemetry?source={source}&year={}&place={}", job.year, job.place))
             .timeout(Duration::from_secs(20))
             .set("Cookie", &cookie)
             .set("Content-Type", "text/plain; charset=utf-8")
@@ -716,10 +742,10 @@ fn base64(data: &[u8]) -> String {
 // The 0.712 app never redeems -t: its web calls only carry what is in its own cookie jar
 // (a DPAPI-protected Netscape cookie list). Without a session there the site cannot tell
 // players apart, so hand the app this player's session the way a browser login would.
-fn seed_2026_cookie_jar(ticket: &str) -> bool {
+fn seed_cookie_jar(ticket: &str) -> bool {
     use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
     let expiry = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) + 30 * 86400;
-    let jar = format!("#HttpOnly_.okakii.lol\tTRUE\t/\tFALSE\t{expiry}\t.ROBLOSECURITY\t{ticket}");
+    let jar = format!("#HttpOnly_.{DOMAIN}\tTRUE\t/\tFALSE\t{expiry}\t.ROBLOSECURITY\t{ticket}");
     let input = CRYPT_INTEGER_BLOB { cbData: jar.len() as u32, pbData: jar.as_ptr() as *mut u8 };
     let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
     if unsafe { CryptProtectData(&input, null(), null(), null(), null(), 0, &mut output) } == 0 {
@@ -730,7 +756,7 @@ fn seed_2026_cookie_jar(ticket: &str) -> bool {
     let dir = PathBuf::from(env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Roblox").join("LocalStorage");
     fs::create_dir_all(&dir).is_ok()
         && fs::write(
-            dir.join("okakii.lol_RobloxCookies.dat"),
+            dir.join(format!("{DOMAIN}_RobloxCookies.dat")),
             format!("{{\"CookiesVersion\":\"1\",\"CookiesData\":\"{}\"}}", base64(&sealed)),
         )
         .is_ok()
@@ -796,7 +822,7 @@ fn seed_2026_client_settings(client_dir: &Path) {
     let dir = client_dir.join("ClientSettings");
     let _ = fs::create_dir_all(&dir);
     let tmp = dir.join("ClientAppSettings.json.tmp");
-    if download(&format!("{BASE_URL}/okakii-launcher/2026/ClientAppSettings.json"), &tmp, false).is_ok()
+    if download(&format!("https://www.{DOMAIN}/okakii-launcher/2026/ClientAppSettings.json"), &tmp, false).is_ok()
         && fs::metadata(&tmp).map(|m| m.len() > 2).unwrap_or(false)
     {
         let _ = fs::rename(&tmp, dir.join("ClientAppSettings.json"));
@@ -805,8 +831,8 @@ fn seed_2026_client_settings(client_dir: &Path) {
     }
 }
 
-fn seed_2026_app_storage(ticket: &str) {
-    let Some(body) = ureq::get(&format!("{BASE_URL}/apisite/users/v1/users/authenticated"))
+fn seed_app_storage(ticket: &str) {
+    let Some(body) = ureq::get(&format!("https://www.{DOMAIN}/apisite/users/v1/users/authenticated"))
         .set("Cookie", &format!(".ROBLOSECURITY={ticket}"))
         .timeout(Duration::from_secs(8))
         .call()
@@ -821,7 +847,7 @@ fn seed_2026_app_storage(ticket: &str) {
     }
     let display = json_field(&body, "displayName").unwrap_or(name);
     let path = PathBuf::from(env::var_os("LOCALAPPDATA").unwrap_or_default())
-        .join("Roblox").join("LocalStorage").join("okakii.lol_appStorage.json");
+        .join("Roblox").join("LocalStorage").join(format!("{DOMAIN}_appStorage.json"));
     let mut pairs = flat_json_pairs(&fs::read_to_string(&path).unwrap_or_default());
     // The app's account picker would offer (and fall back to) whoever was signed in before.
     pairs.retain(|(k, _)| k != "PreviousAccountsList");
@@ -858,43 +884,124 @@ fn close_running_client(exe: &Path) {
     }
 }
 
-fn launch_client(job: &Job, exe: &Path) {
-    set_status("");
-    let year_flag = match job.year {
-        "2026" | "2021" | "2020" | "2018" => format!("&{}=true", job.year),
-        _ => String::new(),
-    };
-    let join = format!("{BASE_URL}/game/PlaceLauncher.ashx?placeid={}&ticket={}{year_flag}", job.place, job.ticket);
-    // The 0.712 client only enters the join flow when it is handed a deep link; passing
+fn client_args(job: &Job, launchtime: u64) -> String {
+    let Job { place, ticket, server, .. } = job;
+    if job.year == "2023" {
+        return format!("--app --deeplink \"roblox://placeId={place}{server}\"");
+    }
+    let join = format!("https://www.{DOMAIN}/game/PlaceLauncher.ashx?placeid={place}{server}");
+    // The 2026 client only enters the join flow when it is handed a deep link; passing
     // -a/-j/-t alone leaves it authenticating and rendering its Home screen, and it never
     // asks for the join script. The full argument set below is the one the binary itself
     // documents (see the placelauncherurl/-b/--rloc/--gloc/--deeplink format string), and
     // --deeplink roblox://experiences/start?placeid=... is what makes Play work.
+    format!(
+        "-t \"{ticket}\" --launchtime={launchtime} -j \"{join}\" -b 1795828549420021 --rloc en_us --gloc en_us --deeplink \"roblox://experiences/start?placeid={place}{server}&launchtime={launchtime}\" -a \"https://www.{DOMAIN}/Login/Negotiate.ashx\""
+    )
+}
+
+// The 2023 client (0.562, 32-bit) only takes settings from roblox.com and robloxlabs.com. Its exe is packed,
+// so this happens in the running process: once its strings are unpacked, our domain replaces robloxlabs.com
+// on that list, and roblox.com in the few URLs that don't follow BaseUrl. "roblox.com" itself stays on the list:
+// replacing it makes the client keep its sign-in in the same file as the real Roblox app.
+const HOSTS_2023: [(&[u8], usize, usize); 5] = [
+    (b"\0robloxlabs.com\0", 1, 14),
+    (b"//apis.roblox.com", 7, 10),
+    (b"//client-telemetry.roblox.com", 19, 10),
+    (b"\0assetdelivery.roblox.com", 15, 10),
+    (b"\0assetgame.roblox.com", 11, 10),
+];
+
+// Where our domain goes in `data`: (offset, length) of each host found.
+fn hosts_2023(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut hits = Vec::new();
+    for (i, w) in data.iter().enumerate() {
+        if *w != 0 && *w != b'/' {
+            continue;
+        }
+        for (text, at, len) in HOSTS_2023 {
+            if data[i..].starts_with(text) {
+                hits.push((i + at, len));
+            }
+        }
+    }
+    hits
+}
+
+fn patch_2023_hosts(child: &std::process::Child) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::{Diagnostics::Debug::*, Memory::*};
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSuspendProcess(process: HANDLE) -> i32;
+        fn NtResumeProcess(process: HANDLE) -> i32;
+    }
+    let process = child.as_raw_handle() as HANDLE;
+    let mut value = DOMAIN.as_bytes().to_vec();
+    value.resize(14, 0);
+    let started = std::time::Instant::now();
+    let mut trusted = None;
+    // The strings appear over a few hundred milliseconds, so keep looking for a while after the first.
+    while started.elapsed() < Duration::from_secs(30) && trusted.is_none_or(|t: std::time::Instant| t.elapsed() < Duration::from_secs(3)) {
+        if unsafe { WaitForSingleObject(process, 0) } == WAIT_OBJECT_0 {
+            return false;
+        }
+        let mut at = 0usize;
+        while at < 0x1_0000_0000 {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { VirtualQueryEx(process, at as _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+                break;
+            }
+            let (base, size) = (info.BaseAddress as usize, info.RegionSize);
+            at = base + size;
+            // Only the exe's own image, and not its code.
+            let data = matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY);
+            if info.State != MEM_COMMIT || info.Type != MEM_IMAGE || !data || size < 0x100000 {
+                continue;
+            }
+            let mut buf = vec![0u8; size];
+            let mut got = 0usize;
+            unsafe { ReadProcessMemory(process, base as _, buf.as_mut_ptr() as _, size, &mut got) };
+            let hits = hosts_2023(&buf[..got]);
+            if hits.is_empty() {
+                continue;
+            }
+            unsafe { NtSuspendProcess(process) };
+            for (offset, len) in hits {
+                let to = (base + offset) as *mut core::ffi::c_void;
+                let mut old = 0;
+                unsafe {
+                    if VirtualProtectEx(process, to, len, PAGE_READWRITE, &mut old) != 0 {
+                        let ok = WriteProcessMemory(process, to, value.as_ptr() as _, len, null_mut()) != 0;
+                        VirtualProtectEx(process, to, len, old, &mut old);
+                        if ok && len == 14 {
+                            trusted = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+            }
+            unsafe { NtResumeProcess(process) };
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    trusted.is_some()
+}
+
+fn launch_client(job: &Job, exe: &Path) {
+    set_status("");
     let launchtime = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let args = match job.year {
-        // This engine quits on any option it doesn't know, so it only gets the ones from its own time.
-        "2017" => format!("--play -a \"{BASE_URL}/Login/Negotiate.ashx\" -t \"{}\" -j \"{join}\" -b 0", job.ticket),
-        _ => format!(
-            "-t \"{}\" --launchtime={} -j \"{join}\" -b 1795828549420021 --rloc en_us --gloc en_us --deeplink \"roblox://experiences/start?placeid={}&launchtime={}\" -a \"{BASE_URL}/Login/Negotiate.ashx\"",
-            job.ticket, launchtime, job.place, launchtime
-        ),
-    };
+    let args = client_args(job, launchtime);
     let client_dir = exe.parent().unwrap_or(Path::new("."));
 
-    // The C++ prefetch URL is a literal apis.roblox.com that the engine's BaseUrl rewrite
-    // does not cover, so the app shell never gets past loading. The verified fix is an
-    // in-memory rewrite of the running client, which cannot be done from Rust with this
-    // windows-sys version: run the tested PowerShell patcher instead.
-    run_host_patcher();
-
-    if job.year == "2026" {
-        close_running_client(exe);
-    }
-    if job.year == "2026" && !seed_2026_cookie_jar(&job.ticket) {
+    close_running_client(exe);
+    if !seed_cookie_jar(&job.ticket) {
         return error_and_close("Could not sign the client in.");
     }
+    seed_app_storage(&job.ticket);
     if job.year == "2026" {
-        seed_2026_app_storage(&job.ticket);
+        // The C++ prefetch URL is a literal apis.roblox.com that the engine's BaseUrl rewrite
+        // does not cover, so the app shell never gets past loading.
+        run_host_patcher();
         seed_2026_client_settings(client_dir);
     }
 
@@ -905,6 +1012,10 @@ fn launch_client(job: &Job, exe: &Path) {
         Err(_) => return error_and_close("Failed to launch the client."),
     };
     let pid = child.id();
+    if job.year == "2023" && !patch_2023_hosts(&child) {
+        let _ = child.kill();
+        return error_and_close("The 2023 client could not be started. Try again.");
+    }
     start_guard(job, pid, client_dir);
     focus_game_window(pid);
     thread::sleep(Duration::from_millis(800));
@@ -922,8 +1033,8 @@ fn launch_client(job: &Job, exe: &Path) {
     close();
 }
 
-fn launch(job: Job) {
-    let client_url = format!("{DOWNLOAD_BASE}/OkakiiClient{}.version", job.year);
+fn launch(mut job: Job) {
+    let client_url = format!("https://{DOMAIN}/download/OkakiiClient{}.version", job.year);
     let client_version = thread::spawn(move || get_text(&client_url, Duration::from_secs(30)));
     let guard_remote = thread::spawn(guard_version);
     if try_self_update() {
@@ -946,6 +1057,11 @@ fn launch(job: Job) {
     }
     clear_stale_asset_cache();
     ensure_guard(guard_remote.join().ok().flatten());
+    // After the downloads, so a first install never outlives the ticket's few minutes unused.
+    let Some(session) = redeem_ticket(&job.ticket) else {
+        return error_and_close("This Play link has expired. Press Play on the site again.");
+    };
+    job.ticket = session;
     launch_client(&job, &exe);
 }
 
@@ -955,7 +1071,7 @@ fn setup() {
         return close();
     }
     for (year, exe) in [("2026", EXE_NAME), (STUDIO_YEAR, STUDIO_EXE)] {
-        let Some(remote) = get_text(&format!("{DOWNLOAD_BASE}/OkakiiClient{year}.version"), Duration::from_secs(30)) else { continue };
+        let Some(remote) = get_text(&format!("https://{DOMAIN}/download/OkakiiClient{year}.version"), Duration::from_secs(30)) else { continue };
         let local = fs::read_to_string(version_file(year)).ok().map(|s| s.trim().to_string());
         if !clients_root().join(year).join(exe).exists() || local.as_deref() != Some(remote.as_str()) {
             if let Err(e) = install_client(year, Some(&remote)) {
@@ -1323,9 +1439,28 @@ mod tests {
 
     #[test]
     fn parses_play_link() {
-        let j = parse_link("okakiiclient://join?place=1818&ticket=abc%7C123&year=2021/").unwrap();
-        assert_eq!((j.place.as_str(), j.ticket.as_str(), j.year), ("1818", "abc|123", "2021"));
-        assert_eq!(parse_link("OKAKIICLIENT://x?place=1&ticket=t&year=1999").unwrap().year, "2017");
+        let j = parse_link("okakiiclient://join?place=1818&ticket=abc%7C123&year=2023/").unwrap();
+        assert_eq!((j.place.as_str(), j.ticket.as_str(), j.year), ("1818", "abc|123", "2023"));
+        assert_eq!(client_args(&j, 5), "--app --deeplink \"roblox://placeId=1818\"");
+        assert_eq!(parse_link("OKAKIICLIENT://x?place=1&ticket=t&year=2018").unwrap().year, "2026");
+        let j = parse_link("okakiiclient://join?place=1818&ticket=t&linkCode=ab-1&year=2026").unwrap();
+        assert!(client_args(&j, 5).contains("experiences/start?placeid=1818&linkCode=ab-1&launchtime=5"));
+    }
+
+    #[test]
+    fn finds_the_2023_hosts() {
+        let data = b"x\0robloxlabs.com\0roblox.com\0\0assetgame.roblox.com\0https://apis.roblox.com/discovery-api/\0www.roblox.com\0";
+        let mut found: Vec<_> = hosts_2023(data).iter().map(|&(at, len)| String::from_utf8_lossy(&data[at..at + len]).into_owned()).collect();
+        found.sort();
+        assert_eq!(found, ["roblox.com", "roblox.com", "robloxlabs.com"]);
+        assert_eq!(hosts_2023(data)[1].0, 39);
+    }
+
+    #[test]
+    fn reads_the_session_cookie() {
+        assert_eq!(session_from_cookie(".ROBLOSECURITY=abc_1; path=/; httponly").as_deref(), Some("abc_1"));
+        assert!(session_from_cookie("rbx_accounts=abc; path=/").is_none());
+        assert!(session_from_cookie(".ROBLOSECURITY=a\" -x; path=/").is_none());
     }
 
     #[test]
@@ -1334,6 +1469,7 @@ mod tests {
         assert!(parse_link("okakiiclient://join?place=1&ticket=a%26x%3D1").is_none());
         assert!(parse_link("okakiiclient://join?place=1%20x&ticket=t").is_none());
         assert!(parse_link("https://join?place=1&ticket=t").is_none());
+        assert!(parse_link("okakiiclient://join?place=1&ticket=t&linkCode=a%22%20-x").is_none());
         assert!(parse_link("okakiiclient://join").is_none());
     }
 
