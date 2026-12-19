@@ -541,7 +541,7 @@ const HOST_PATCHER_PS1: &str = "param(
 # literal, which is NOT in that set - so it goes to the real Roblox API, gets an empty
 # response back, and the Home page spins forever.
 #
-# Ryzon solved this by patching the running process instead of the binary (patching the .exe
+# This patches the running process instead of the binary (patching the .exe
 # or its Hyperion loader DLL makes the process abort with 0xC0000409 instead, because
 # Byfron checks its own image). Both strings are 10 bytes, so this is an in-place,
 # same-length overwrite: no terminator or length table is disturbed.
